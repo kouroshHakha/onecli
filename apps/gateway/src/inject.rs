@@ -37,6 +37,13 @@ pub(crate) enum Injection {
         name: String,
         value: String,
     },
+    /// Replace a header only when its whole value is `placeholder`.
+    /// Lets several keys share one host: the caller names the key it wants.
+    SwapHeader {
+        name: String,
+        placeholder: String,
+        value: String,
+    },
     RemoveHeader {
         name: String,
     },
@@ -128,6 +135,24 @@ pub(crate) fn apply_injections(
                             header = %name,
                             "injection skipped: invalid header name or value"
                         );
+                    }
+                }
+                Injection::SwapHeader {
+                    name,
+                    placeholder,
+                    value,
+                } => {
+                    if let (Ok(header_name), Ok(header_value)) = (
+                        HeaderName::from_bytes(name.as_bytes()),
+                        HeaderValue::from_str(value),
+                    ) {
+                        let named = headers
+                            .get(&header_name)
+                            .is_some_and(|v| v.as_bytes() == placeholder.as_bytes());
+                        if named {
+                            headers.insert(header_name, header_value);
+                            count += 1;
+                        }
                     }
                 }
                 Injection::ReplaceHeader { name, value } => {
