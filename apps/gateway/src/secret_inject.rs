@@ -106,6 +106,16 @@ pub(crate) fn build_injections(
                     .and_then(|c| c.get("valueFormat"))
                     .and_then(|v| v.as_str());
 
+                // `{value:NAME}` — inject only when the caller sent NAME in this
+                // header, so several keys can share one host.
+                if let Some((format, key_name)) = value_format.and_then(named_value_format) {
+                    return vec![Injection::SwapHeader {
+                        name: header_name.to_string(),
+                        placeholder: format.replace("{value}", &key_name),
+                        value: format.replace("{value}", decrypted_value),
+                    }];
+                }
+
                 let value = match value_format {
                     Some(fmt) => fmt.replace("{value}", decrypted_value),
                     None => decrypted_value.to_string(),
@@ -301,9 +311,89 @@ async fn refresh_openai_oauth_token(
     Ok((access_token, refresh_token))
 }
 
+/// Split `Bearer {value:NAME}` into (`Bearer {value}`, `NAME`).
+/// `None` when the format names no key or the name is not `[A-Za-z0-9_-]+`.
+fn named_value_format(format: &str) -> Option<(String, String)> {
+    let (before, rest) = format.split_once("{value:")?;
+    let (name, after) = rest.split_once('}')?;
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    valid.then(|| (format!("{before}{{value}}{after}"), name.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn send(
+        rules: &[crate::inject::InjectionRule],
+        header: &str,
+        sent: &str,
+        path: &str,
+    ) -> String {
+        let name = hyper::header::HeaderName::from_bytes(header.as_bytes()).unwrap();
+        let mut h = hyper::HeaderMap::new();
+        h.insert(name.clone(), sent.parse().unwrap());
+        crate::inject::apply_injections(&mut h, &mut path.to_string(), rules);
+        h[name].to_str().unwrap().to_string()
+    }
+
+    fn rule(header: &str, format: &str, key: &str, path: &str) -> crate::inject::InjectionRule {
+        let config = serde_json::json!({"headerName": header, "valueFormat": format});
+        crate::inject::InjectionRule {
+            path_pattern: path.to_string(),
+            injections: build_injections("generic", key, Some(&config), None),
+        }
+    }
+
+    #[test]
+    fn named_keys_share_a_host() {
+        let a = rule("cookie", "cli_token={value:anyscale_prod}", "REAL1", "*");
+        let b = rule("cookie", "cli_token={value:anyscale_prod_ro}", "REAL2", "*");
+        for rules in [[a.clone(), b.clone()], [b, a]] {
+            let go = |s: &str| send(&rules, "cookie", s, "/api/v2/userinfo/");
+            assert_eq!(go("cli_token=anyscale_prod"), "cli_token=REAL1");
+            assert_eq!(go("cli_token=anyscale_prod_ro"), "cli_token=REAL2");
+            assert_eq!(go("cli_token=anyscale_other"), "cli_token=anyscale_other");
+        }
+    }
+
+    #[test]
+    fn named_key_stays_on_its_path() {
+        let rules = [
+            rule("authorization", "Bearer {value:or_user}", "USER", "*"),
+            rule(
+                "authorization",
+                "Bearer {value:or_admin}",
+                "ADMIN",
+                "/api/v1/keys*",
+            ),
+        ];
+        let go = |s: &str, p: &str| send(&rules, "authorization", s, p);
+        assert_eq!(
+            go("Bearer or_user", "/api/v1/chat/completions"),
+            "Bearer USER"
+        );
+        assert_eq!(go("Bearer or_admin", "/api/v1/keys"), "Bearer ADMIN");
+        assert_eq!(
+            go("Bearer or_admin", "/api/v1/chat/completions"),
+            "Bearer or_admin"
+        );
+    }
+
+    #[test]
+    fn a_value_that_contains_another_name_is_not_swapped_again() {
+        let rules = [
+            rule("authorization", "Bearer {value:a_one}", "x.a_two", "*"),
+            rule("authorization", "Bearer {value:a_two}", "TWO", "*"),
+        ];
+        assert_eq!(
+            send(&rules, "authorization", "Bearer a_one", "/"),
+            "Bearer x.a_two"
+        );
+    }
 
     // ── openai oauth refresh ───────────────────────────────────────────
 
