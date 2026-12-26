@@ -115,6 +115,13 @@ pub(crate) fn apply_injections(
     rules: &[InjectionRule],
 ) -> usize {
     let mut count = 0;
+    // What the caller sent. A key asked for by name wins over one that another
+    // rule set on the same header, such as an app connection's.
+    let sent = rules
+        .iter()
+        .flat_map(|rule| &rule.injections)
+        .any(|injection| matches!(injection, Injection::SwapHeader { .. }))
+        .then(|| headers.clone());
 
     for rule in rules {
         if !path_matches(request_path, &rule.path_pattern) {
@@ -146,8 +153,9 @@ pub(crate) fn apply_injections(
                         HeaderName::from_bytes(name.as_bytes()),
                         HeaderValue::from_str(value),
                     ) {
-                        let named = headers
-                            .get(&header_name)
+                        let named = sent
+                            .as_ref()
+                            .and_then(|sent| sent.get(&header_name))
                             .is_some_and(|v| v.as_bytes() == placeholder.as_bytes());
                         if named {
                             headers.insert(header_name, header_value);

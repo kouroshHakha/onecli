@@ -384,6 +384,26 @@ mod tests {
     }
 
     #[test]
+    fn a_named_key_wins_over_an_app_connection() {
+        let app = crate::inject::InjectionRule {
+            path_pattern: "*".to_string(),
+            injections: vec![crate::inject::Injection::SetHeader {
+                name: "authorization".to_string(),
+                value: "Basic BOT".to_string(),
+            }],
+        };
+        let mine = rule("authorization", "Basic {value:github_git}", "MINE", "*");
+        let rules = crate::inject::merge_injection_rules(vec![app], vec![mine]);
+        let go = |s: &str| send(&rules, "authorization", s, "/o/r.git/info/refs");
+        assert_eq!(go("Basic github_git"), "Basic MINE");
+        assert_eq!(go("Basic anything-else"), "Basic BOT");
+        // Without a header, the app connection signs in as before.
+        let mut none = hyper::HeaderMap::new();
+        crate::inject::apply_injections(&mut none, &mut "/o/r.git".to_string(), &rules);
+        assert_eq!(none["authorization"], "Basic BOT");
+    }
+
+    #[test]
     fn a_value_that_contains_another_name_is_not_swapped_again() {
         let rules = [
             rule("authorization", "Bearer {value:a_one}", "x.a_two", "*"),
