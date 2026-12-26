@@ -165,7 +165,12 @@ pub(crate) fn apply_injections(
                 }
                 Injection::ReplaceHeader { name, value } => {
                     if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
-                        if headers.contains_key(&header_name) {
+                        // An agent that signed in to Claude itself sends a real login,
+                        // not a placeholder. That one stays.
+                        let own_login = headers
+                            .get(&header_name)
+                            .is_some_and(|v| v.as_bytes().starts_with(b"Bearer sk-ant-oat"));
+                        if headers.contains_key(&header_name) && !own_login {
                             if let Ok(header_value) = HeaderValue::from_str(value) {
                                 headers.insert(header_name, header_value);
                                 count += 1;
@@ -1182,6 +1187,30 @@ mod tests {
         let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
         assert_eq!(count, 1);
         assert_eq!(headers.get("authorization").unwrap(), "Bearer real-token");
+    }
+
+    #[test]
+    fn inject_replace_header_keeps_the_agents_own_claude_login() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer sk-ant-oat01-own"),
+        );
+
+        let rules = vec![make_rule(
+            "*",
+            vec![Injection::ReplaceHeader {
+                name: "authorization".to_string(),
+                value: "Bearer sk-ant-oat01-gateway".to_string(),
+            }],
+        )];
+
+        let count = apply_injections(&mut headers, &mut "/".to_string(), &rules);
+        assert_eq!(count, 0);
+        assert_eq!(
+            headers.get("authorization").unwrap(),
+            "Bearer sk-ant-oat01-own"
+        );
     }
 
     #[test]
