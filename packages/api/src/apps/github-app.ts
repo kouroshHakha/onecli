@@ -1,5 +1,6 @@
 import { createSign } from "crypto";
-import type { AppDefinition } from "./types";
+import { ServiceError } from "../services/errors";
+import type { AppDefinition, OAuthExchangeResult } from "./types";
 
 export const normalizePem = (key: string): string => {
   let normalized = key.replace(/\\n/g, "\n").trim();
@@ -47,6 +48,76 @@ export const signGitHubAppJwt = (appId: string, privateKey: string): string => {
   const signature = sign.sign(pem, "base64url");
 
   return `${unsigned}.${signature}`;
+};
+
+/**
+ * Connects an app the caller already created and installed, from its id and
+ * private key alone. Nothing is saved as the provider's app config, so several
+ * GitHub Apps can be connected side by side, one connection each.
+ */
+const connectInstalledApp = async (
+  fields: Record<string, string>,
+): Promise<OAuthExchangeResult> => {
+  const appId = fields.appId!.trim();
+  let privateKey: string;
+  let jwt: string;
+  try {
+    privateKey = normalizePem(fields.privateKey!);
+    jwt = signGitHubAppJwt(appId, privateKey);
+  } catch {
+    throw new ServiceError("BAD_REQUEST", "That is not a valid private key");
+  }
+
+  const get = async <T>(path: string, authenticate = true): Promise<T> => {
+    const res = await fetch(`https://api.github.com${path}`, {
+      headers: {
+        ...(authenticate && { Authorization: `Bearer ${jwt}` }),
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+    });
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      throw new ServiceError(
+        "BAD_REQUEST",
+        `GitHub refused the app: ${body.message ?? res.status}`,
+      );
+    }
+    return (await res.json()) as T;
+  };
+
+  const app = await get<{ slug: string }>("/app");
+  const installations = await get<{ id: number }[]>("/app/installations");
+  if (installations.length !== 1) {
+    throw new ServiceError(
+      "BAD_REQUEST",
+      installations.length === 0
+        ? `The GitHub App ${app.slug} is not installed anywhere yet`
+        : `The GitHub App ${app.slug} is installed on ${installations.length} accounts, expected one`,
+    );
+  }
+
+  const method = githubApp.connectionMethod;
+  if (method.type !== "oauth") throw new Error("unreachable");
+  const result = await method.exchangeCode({
+    appCredentials: { appId, privateKey },
+    callbackParams: { installation_id: String(installations[0]!.id) },
+    redirectUri: "",
+  });
+
+  // The app's bot user is who its commits belong to. Only the author email
+  // needs the id, so a failed lookup does not fail the connection.
+  const bot = await get<{ id: number }>(
+    `/users/${encodeURIComponent(`${app.slug}[bot]`)}`,
+    false,
+  ).catch(() => null);
+
+  return {
+    ...result,
+    metadata: { ...result.metadata, appSlug: app.slug, botUserId: bot?.id },
+  };
 };
 
 export const githubApp: AppDefinition = {
@@ -266,6 +337,21 @@ export const githubApp: AppDefinition = {
       };
     },
   },
+  additionalMethods: [
+    {
+      type: "credentials_import",
+      fields: [
+        { name: "appId", label: "App ID", placeholder: "123456" },
+        {
+          name: "privateKey",
+          label: "Private Key",
+          placeholder: "-----BEGIN RSA PRIVATE KEY-----...",
+          secret: true,
+        },
+      ],
+      exchangeCredentials: connectInstalledApp,
+    },
+  ],
   available: true,
   configurable: {
     fields: [
